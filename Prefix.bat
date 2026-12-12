@@ -5,9 +5,9 @@ if not exist "%~dp0Prefix.ps1" (
 	echo Move this file to the directory where Prefix.ps1 exsits.
 	exit /b 1
 )
-where pwsh.exe >nul 2>&1
+where pwsh.exe /q
 if errorlevel 1 (
-	where powershell.exe >nul 2>&1
+	where powershell.exe /q
 	if errorlevel 1 (
 		echo Could not find PowerShell!
 		echo Install Windows PowerShell or PowerShell 7
