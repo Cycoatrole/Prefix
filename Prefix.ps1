@@ -9,6 +9,9 @@
      -Publisher Cycoatrole -ProductName MyApp -FriendlyName "My App" -CLISetup $false -GUISetup $true
 
 .EXAMPLE
+  .\Prefix.ps1                    (no arguments, or -GUIOpen: opens the builder window)
+
+.EXAMPLE
   .\Prefix.ps1 -InstallerFileScript .\MyAppSetup.prx      (alias: -prxr)
 
   Command-line parameters override values from the .prx file. Add -Verbose for build details.
@@ -78,6 +81,7 @@ param(
     [bool]$GUISetup = $true,
     [string]$SignCertThumbprint,
     [string]$TimestampServer = 'http://timestamp.digicert.com',
+    [switch]$GUIOpen,
     [Alias('prxr', 'prx')][string]$InstallerFileScript
 )
 
@@ -126,6 +130,401 @@ $prxMap = @{
     runappasadmincheckbox = 'RunAppAsAdminCheckBox'; runappasadmin = 'RunAppAsAdmin'
     installdetails = 'InstallDetails'; clisetup = 'CLISetup'; guisetup = 'GUISetup'
     signcertthumbprint = 'SignCertThumbprint'; timestampserver = 'TimestampServer'
+}
+
+# ---------------------------------------------------------------- GUI (no arguments, or -GUIOpen)
+function Get-Rel([string]$path, [string]$base) {
+    if ($path -and [IO.Path]::IsPathRooted($path)) {
+        $b = $base.TrimEnd('\') + '\'
+        if ($path.StartsWith($b, [StringComparison]::OrdinalIgnoreCase)) { return '.\' + $path.Substring($b.Length) }
+    }
+    $path
+}
+
+function Show-PrefixGui {
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    if (-not ('PrefixNative.Dpi' -as [type])) {
+        Add-Type -Namespace PrefixNative -Name Dpi -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetProcessDPIAware();'
+    }
+    try { [void][PrefixNative.Dpi]::SetProcessDPIAware() } catch { }   # crisp text on high-DPI screens
+    [Windows.Forms.Application]::EnableVisualStyles()
+
+    # ---- palette & fonts
+    function Col([string]$hex) { [Drawing.ColorTranslator]::FromHtml($hex) }
+    $accent = Col '#6D5DFB'; $accent2 = Col '#22C3E6'; $accentDark = Col '#5646E8'
+    $cBg = Col '#F4F6FB'; $cText = Col '#1F2937'; $cMuted = Col '#6B7280'; $cLine = Col '#DDE2EE'; $cHover = Col '#ECEFF8'
+    $cLogBg = Col '#0B1220'; $cLogText = Col '#E2E8F0'; $cLogMuted = Col '#7C8BA5'
+    $cWarn = Col '#FBBF24'; $cErr = Col '#F87171'; $cOk = Col '#34D399'
+    $fBase = New-Object Drawing.Font('Segoe UI', 9.5)
+    $fBold = New-Object Drawing.Font('Segoe UI', 9.5, [Drawing.FontStyle]::Bold)
+    $fSection = New-Object Drawing.Font('Segoe UI Semibold', 10.5)
+    $fTitle = New-Object Drawing.Font('Segoe UI Semibold', 20)
+    $fSub = New-Object Drawing.Font('Segoe UI', 10)
+
+    # ---- helpers
+    function Get-RoundPath([Drawing.RectangleF]$r, [single]$rad) {
+        $p = New-Object Drawing.Drawing2D.GraphicsPath
+        $d = $rad * 2
+        $p.AddArc($r.X, $r.Y, $d, $d, 180, 90)
+        $p.AddArc($r.Right - $d, $r.Y, $d, $d, 270, 90)
+        $p.AddArc($r.Right - $d, $r.Bottom - $d, $d, $d, 0, 90)
+        $p.AddArc($r.X, $r.Bottom - $d, $d, $d, 90, 90)
+        $p.CloseFigure()
+        $p
+    }
+    function Draw-Logo($g, [single]$x, [single]$y, [single]$size, [bool]$gradient) {
+        $rect = New-Object Drawing.RectangleF($x, $y, $size, $size)
+        $path = Get-RoundPath $rect ($size * 0.24)
+        if ($gradient) { $brush = New-Object Drawing.Drawing2D.LinearGradientBrush($rect, $accent, $accent2, 45.0) }
+        else { $brush = New-Object Drawing.SolidBrush([Drawing.Color]::FromArgb(70, 255, 255, 255)) }
+        $g.FillPath($brush, $path)
+        $f = New-Object Drawing.Font('Segoe UI', ($size * 0.55), [Drawing.FontStyle]::Bold, [Drawing.GraphicsUnit]::Pixel)
+        $sf = New-Object Drawing.StringFormat
+        $sf.Alignment = [Drawing.StringAlignment]::Center; $sf.LineAlignment = [Drawing.StringAlignment]::Center
+        $g.DrawString('P', $f, [Drawing.Brushes]::White, (New-Object Drawing.RectangleF($x, ($y + ($size * 0.02)), $size, $size)), $sf)
+        $brush.Dispose(); $path.Dispose(); $f.Dispose()
+    }
+    function New-AppIcon {
+        $bmp = New-Object Drawing.Bitmap(64, 64)
+        $g = [Drawing.Graphics]::FromImage($bmp)
+        $g.SmoothingMode = 'AntiAlias'; $g.TextRenderingHint = 'AntiAlias'
+        Draw-Logo $g 2 2 60 $true
+        $g.Dispose()
+        [Drawing.Icon]::FromHandle($bmp.GetHicon())
+    }
+    function Set-DoubleBuffered($ctl) {
+        $ctl.GetType().GetProperty('DoubleBuffered', [Reflection.BindingFlags]'Instance,NonPublic').SetValue($ctl, $true, $null)
+    }
+    function Set-ButtonStyle($b, [bool]$primary) {
+        $b.FlatStyle = 'Flat'
+        $b.UseVisualStyleBackColor = $false
+        $b.Cursor = [Windows.Forms.Cursors]::Hand
+        $b.AutoSize = $true
+        $b.Padding = New-Object Windows.Forms.Padding(12, 3, 12, 3)
+        $b.Margin = New-Object Windows.Forms.Padding(3, 3, 6, 3)
+        if ($primary) {
+            $b.BackColor = $accent; $b.ForeColor = [Drawing.Color]::White; $b.Font = $fBold
+            $b.FlatAppearance.BorderSize = 0
+            $b.FlatAppearance.MouseOverBackColor = $accentDark
+            $b.FlatAppearance.MouseDownBackColor = $accentDark
+        } else {
+            $b.BackColor = [Drawing.Color]::White; $b.ForeColor = $cText; $b.Font = $fBase
+            $b.FlatAppearance.BorderSize = 1
+            $b.FlatAppearance.BorderColor = $cLine
+            $b.FlatAppearance.MouseOverBackColor = $cHover
+            $b.FlatAppearance.MouseDownBackColor = $cLine
+        }
+    }
+
+    $pathKeys = 'Source', 'Output', 'SetupIcon'
+    $fields = @{}; $checks = @{}
+    $textKeys = New-Object Collections.Generic.List[string]
+    $checkKeys = New-Object Collections.Generic.List[string]
+    $state = @{ Flow = $null; Last = $null }
+
+    # ---- window (no title-bar icon: ShowIcon = false; the custom icon only shows in the taskbar)
+    $form = New-Object Windows.Forms.Form
+    $form.Text = 'Prefix - Setup Builder'
+    $form.ShowIcon = $false
+    $form.Icon = New-AppIcon
+    $form.StartPosition = 'CenterScreen'
+    $form.AutoScaleDimensions = New-Object Drawing.SizeF(96, 96)
+    $form.AutoScaleMode = 'Dpi'
+    $form.ClientSize = New-Object Drawing.Size(880, 780)
+    $form.MinimumSize = New-Object Drawing.Size(720, 580)
+    $form.BackColor = $cBg; $form.ForeColor = $cText; $form.Font = $fBase
+    Set-DoubleBuffered $form
+    $tip = New-Object Windows.Forms.ToolTip
+
+    # ---- gradient header with the Prefix logo
+    $header = New-Object Windows.Forms.Panel
+    $header.Dock = 'Top'; $header.Height = 92
+    Set-DoubleBuffered $header
+    $header.Add_Paint({
+        param($s, $e)
+        $g = $e.Graphics
+        $r = $s.ClientRectangle
+        if ($r.Width -lt 1 -or $r.Height -lt 1) { return }
+        $g.SmoothingMode = 'AntiAlias'; $g.TextRenderingHint = 'ClearTypeGridFit'
+        $br = New-Object Drawing.Drawing2D.LinearGradientBrush($r, $accent, $accent2, 0.0)
+        $g.FillRectangle($br, $r); $br.Dispose()
+        Draw-Logo $g 26 22 48 $false
+        $g.DrawString('Prefix', $fTitle, [Drawing.Brushes]::White, 88, 15)
+        $sub = New-Object Drawing.SolidBrush([Drawing.Color]::FromArgb(225, 255, 255, 255))
+        $g.DrawString('Build a single-file setup .exe from any folder', $fSub, $sub, 91, 56)
+        $sub.Dispose()
+    })
+
+    # ---- scrollable form area
+    $scroll = New-Object Windows.Forms.Panel
+    $scroll.Dock = 'Fill'; $scroll.AutoScroll = $true; $scroll.BackColor = $cBg
+    $tbl = New-Object Windows.Forms.TableLayoutPanel
+    $tbl.Dock = 'Top'; $tbl.AutoSize = $true; $tbl.ColumnCount = 3; $tbl.BackColor = $cBg
+    $tbl.Padding = New-Object Windows.Forms.Padding(26, 6, 26, 14)
+    Set-DoubleBuffered $tbl
+    [void]$tbl.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle([Windows.Forms.SizeType]::AutoSize)))
+    [void]$tbl.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle([Windows.Forms.SizeType]::Percent, 100)))
+    [void]$tbl.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle([Windows.Forms.SizeType]::AutoSize)))
+    $scroll.Controls.Add($tbl)
+
+    function New-Row {
+        $r = $tbl.RowCount
+        $tbl.RowCount = $r + 1
+        [void]$tbl.RowStyles.Add((New-Object Windows.Forms.RowStyle([Windows.Forms.SizeType]::AutoSize)))
+        $r
+    }
+    function Add-Header([string]$text) {
+        $r = New-Row
+        $l = New-Object Windows.Forms.Label
+        $l.Text = $text.ToUpper(); $l.AutoSize = $true; $l.Font = $fSection; $l.ForeColor = $accent
+        $l.Margin = New-Object Windows.Forms.Padding(3, 16, 3, 2)
+        $tbl.Controls.Add($l, 0, $r); $tbl.SetColumnSpan($l, 3)
+        $r2 = New-Row
+        $line = New-Object Windows.Forms.Panel
+        $line.Height = 1; $line.Dock = 'Fill'; $line.BackColor = $cLine
+        $line.Margin = New-Object Windows.Forms.Padding(3, 0, 3, 6)
+        $tbl.Controls.Add($line, 0, $r2); $tbl.SetColumnSpan($line, 3)
+    }
+    function Add-Field([string]$key, [string]$label, [string]$kind, [string]$default, [string]$hint) {
+        $r = New-Row
+        $l = New-Object Windows.Forms.Label
+        $l.Text = $label; $l.AutoSize = $true; $l.Anchor = 'Left'; $l.ForeColor = $cMuted
+        $l.Margin = New-Object Windows.Forms.Padding(3, 6, 14, 3)
+        $t = New-Object Windows.Forms.TextBox
+        $t.Dock = 'Fill'; $t.Text = $default; $t.BorderStyle = 'FixedSingle'
+        $t.BackColor = [Drawing.Color]::White; $t.ForeColor = $cText
+        $t.Margin = New-Object Windows.Forms.Padding(3, 5, 3, 5)
+        $tbl.Controls.Add($l, 0, $r); $tbl.Controls.Add($t, 1, $r)
+        $tip.SetToolTip($t, $hint); $tip.SetToolTip($l, $hint)
+        if ($kind) {
+            $b = New-Object Windows.Forms.Button
+            $b.Text = 'Browse'
+            Set-ButtonStyle $b $false
+            $b.Add_Click({
+                if ($kind -eq 'folder') {
+                    $d = New-Object Windows.Forms.FolderBrowserDialog
+                    if ($d.ShowDialog() -eq 'OK') { $t.Text = $d.SelectedPath }
+                } elseif ($kind -eq 'save') {
+                    $d = New-Object Windows.Forms.SaveFileDialog
+                    $d.Filter = 'Setup program (*.exe)|*.exe'
+                    if ($d.ShowDialog() -eq 'OK') { $t.Text = $d.FileName }
+                } elseif ($kind -eq 'ico') {
+                    $d = New-Object Windows.Forms.OpenFileDialog
+                    $d.Filter = 'Icon (*.ico)|*.ico'
+                    if ($d.ShowDialog() -eq 'OK') { $t.Text = $d.FileName }
+                }
+            }.GetNewClosure())
+            $tbl.Controls.Add($b, 2, $r)
+        }
+        $fields[$key] = $t; $textKeys.Add($key)
+    }
+    function Add-FlowRow {
+        $r = New-Row
+        $f = New-Object Windows.Forms.FlowLayoutPanel
+        $f.AutoSize = $true; $f.Dock = 'Fill'; $f.WrapContents = $true; $f.BackColor = $cBg
+        $tbl.Controls.Add($f, 0, $r); $tbl.SetColumnSpan($f, 3)
+        $state.Flow = $f
+    }
+    function Add-Check([string]$key, [string]$label, [bool]$default, [string]$hint) {
+        $c = New-Object Windows.Forms.CheckBox
+        $c.Text = $label; $c.Checked = $default; $c.AutoSize = $false; $c.Width = 385; $c.Height = 26
+        $c.ForeColor = $cText; $c.Cursor = [Windows.Forms.Cursors]::Hand
+        $tip.SetToolTip($c, $hint)
+        $state.Flow.Controls.Add($c)
+        $checks[$key] = $c; $checkKeys.Add($key)
+    }
+
+    Add-Header 'Package'
+    Add-Field 'Source' 'Source folder *' 'folder' '' 'Folder with the files to package (required).'
+    Add-Field 'Output' 'Output setup .exe' 'save' '' 'Where to write the setup. Empty = .\dist\<Name>Setup.exe'
+    Add-Field 'Name' 'Name' '' '' 'Internal id used for file names. Default: ProductName or folder name.'
+    Add-Field 'ProductName' 'Product name' '' '' 'Default install folder name and Apps & features key. No \ / : * ? " < > |'
+    Add-Field 'FriendlyName' 'Friendly name' '' '' 'Name shown in windows, the desktop shortcut and Apps & features.'
+    Add-Field 'Publisher' 'Publisher' '' '' 'Company / author shown in the exe properties and Apps & features.'
+    Add-Field 'Version' 'Version' '' '1.0.0.0' 'Up to four numbers, e.g. 1.2.3.4'
+    Add-Field 'Exe' 'Main exe (inside source)' '' '' 'Used for the shortcut and run-as-admin. Empty = auto-detect.'
+    Add-Field 'SetupIcon' 'Setup icon (.ico)' 'ico' '' 'Icon of the setup exe.'
+
+    Add-Header 'Install locations'
+    Add-Field 'DefaultInstallLocation' 'Default (all users)' '' '' 'e.g. C:\Program Files\MyApp  (%ENV% variables allowed). All-users installs must be inside Program Files.'
+    Add-Field 'DefaultUserInstallLocation' 'Default (current user)' '' '' 'Empty = %LocalAppData%\Programs\<ProductName>'
+
+    Add-Header 'Setup behavior'
+    Add-FlowRow
+    Add-Check 'SetupAdmin' 'Setup always runs as administrator' $false 'Manifest requireAdministrator (UAC prompt on start).'
+    Add-Check 'InstallToWhatUserPopup' 'Ask: current user / all users' $true 'Shows the "install for" page with the UAC shield.'
+    Add-Check 'InstallLocation' 'Let the user choose the folder' $true 'Shows the install location page.'
+    Add-Check 'InstallDetails' 'Show install details page' $true 'Summary page before installing.'
+    Add-Check 'AddToPathCheckBox' 'Show "Add to PATH" option' $true ''
+    Add-Check 'AddToPath' '   ...add to PATH by default' $true 'Value used (or default of the checkbox).'
+    Add-Check 'DesktopShortcutCheckBox' 'Show "Desktop shortcut" option' $true ''
+    Add-Check 'DesktopShortcut' '   ...create shortcut by default' $true ''
+    Add-Check 'RunAppAsAdminCheckBox' 'Show "Run app as administrator" option' $true ''
+    Add-Check 'RunAppAsAdmin' '   ...run app as administrator by default' $false 'Forces the installed app to always ask for admin rights.'
+    Add-Check 'GUISetup' 'GUI setup (window)' $true ''
+    Add-Check 'CLISetup' 'CLI setup (console, --cli)' $false 'With GUI also on, start the setup with --cli for the console wizard.'
+
+    Add-Header 'Signing (optional)'
+    Add-Field 'SignCertThumbprint' 'Certificate thumbprint' '' '' 'Thumbprint of a code-signing certificate in your personal store.'
+
+    # ---- bottom: actions + terminal-style log
+    $bottom = New-Object Windows.Forms.Panel
+    $bottom.Dock = 'Bottom'; $bottom.Height = 290; $bottom.BackColor = $cBg
+    $logHost = New-Object Windows.Forms.Panel
+    $logHost.Dock = 'Fill'; $logHost.BackColor = $cLogBg
+    $logHost.Padding = New-Object Windows.Forms.Padding(16, 12, 8, 10)
+    $log = New-Object Windows.Forms.RichTextBox
+    $log.Dock = 'Fill'; $log.ReadOnly = $true; $log.BorderStyle = 'None'; $log.BackColor = $cLogBg
+    $log.ForeColor = $cLogText; $log.Font = New-Object Drawing.Font('Consolas', 9.5); $log.DetectUrls = $false
+    $logHost.Controls.Add($log)
+
+    $prog = New-Object Windows.Forms.ProgressBar
+    $prog.Style = 'Marquee'; $prog.MarqueeAnimationSpeed = 25; $prog.Dock = 'Top'; $prog.Height = 5; $prog.Visible = $false
+
+    $btns = New-Object Windows.Forms.FlowLayoutPanel
+    $btns.Dock = 'Top'; $btns.Height = 52; $btns.BackColor = $cBg
+    $btns.Padding = New-Object Windows.Forms.Padding(23, 9, 8, 0)
+    $btnBuild = New-Object Windows.Forms.Button; $btnBuild.Text = 'Build setup'; Set-ButtonStyle $btnBuild $true
+    $btnLoad = New-Object Windows.Forms.Button; $btnLoad.Text = 'Load .prx'; Set-ButtonStyle $btnLoad $false
+    $btnSave = New-Object Windows.Forms.Button; $btnSave.Text = 'Save .prx'; Set-ButtonStyle $btnSave $false
+    $btnShow = New-Object Windows.Forms.Button; $btnShow.Text = 'Show in folder'; Set-ButtonStyle $btnShow $false; $btnShow.Enabled = $false
+    $btnClose = New-Object Windows.Forms.Button; $btnClose.Text = 'Close'; Set-ButtonStyle $btnClose $false
+    $chkVerbose = New-Object Windows.Forms.CheckBox
+    $chkVerbose.Text = 'Verbose'; $chkVerbose.Checked = $true; $chkVerbose.AutoSize = $true; $chkVerbose.ForeColor = $cText
+    $chkVerbose.Margin = New-Object Windows.Forms.Padding(10, 8, 3, 3)
+    $status = New-Object Windows.Forms.Label
+    $status.Text = 'Ready'; $status.AutoSize = $true; $status.ForeColor = $cMuted
+    $status.Margin = New-Object Windows.Forms.Padding(14, 9, 3, 3)
+    $btns.Controls.AddRange([Windows.Forms.Control[]]@($btnBuild, $btnLoad, $btnSave, $btnShow, $btnClose, $chkVerbose, $status))
+
+    $bottom.Controls.Add($logHost)   # fill first, then the edge-docked controls
+    $bottom.Controls.Add($prog)
+    $bottom.Controls.Add($btns)
+    $form.Controls.Add($scroll)
+    $form.Controls.Add($bottom)
+    $form.Controls.Add($header)
+
+    function Write-Log([string]$text, $color) {
+        $log.SelectionStart = $log.TextLength
+        $log.SelectionLength = 0
+        $log.SelectionColor = $color
+        $log.AppendText($text + "`n")
+        $log.SelectionColor = $log.ForeColor
+        $log.ScrollToCaret()
+    }
+    Write-Log 'Fill in the fields above and press "Build setup".' $cLogMuted
+
+    $collect = {
+        $p = [ordered]@{}
+        foreach ($k in $textKeys) { $v = $fields[$k].Text.Trim(); if ($v) { $p[$k] = $v } }
+        foreach ($k in $checkKeys) { $p[$k] = [bool]$checks[$k].Checked }
+        $p
+    }
+
+    $btnBuild.Add_Click({
+        $p = & $collect
+        if (-not $p.Contains('Source')) {
+            [void][Windows.Forms.MessageBox]::Show('Choose a source folder first.', 'Prefix', 'OK', 'Warning'); return
+        }
+        if (-not ($p['GUISetup'] -or $p['CLISetup'])) {
+            [void][Windows.Forms.MessageBox]::Show('Enable GUI setup and/or CLI setup.', 'Prefix', 'OK', 'Warning'); return
+        }
+        $verbose = $chkVerbose.Checked
+        $btnBuild.Enabled = $false; $btnShow.Enabled = $false
+        $form.Cursor = [Windows.Forms.Cursors]::WaitCursor
+        $log.Clear(); $state.Last = $null
+        $prog.Visible = $true
+        $status.ForeColor = $cMuted; $status.Text = 'Building...'
+        $ok = $true
+        try {
+            & $PSCommandPath @p -Verbose:$verbose *>&1 | ForEach-Object {
+                $rec = $_; $line = "$rec"; $color = $cLogText
+                if ($rec -is [Management.Automation.VerboseRecord]) { $color = $cLogMuted }
+                elseif ($rec -is [Management.Automation.WarningRecord]) { $color = $cWarn; $line = 'WARNING: ' + $line }
+                elseif ($rec -is [Management.Automation.ErrorRecord]) { $color = $cErr; $line = 'ERROR: ' + $line; $ok = $false }
+                elseif ($line -match '^Created:\s+(.+)$') { $color = $cOk; $state.Last = $Matches[1].Trim() }
+                elseif ($line -match '^SHA256:') { $color = $cOk }
+                Write-Log $line $color
+                [Windows.Forms.Application]::DoEvents()
+            }
+        } catch {
+            $ok = $false
+            Write-Log ('ERROR: ' + $_.Exception.Message) $cErr
+        } finally {
+            $form.Cursor = [Windows.Forms.Cursors]::Default
+            $prog.Visible = $false
+            $btnBuild.Enabled = $true
+            if ($state.Last -and (Test-Path -LiteralPath $state.Last)) { $btnShow.Enabled = $true }
+        }
+        if ($ok -and $state.Last) { $status.ForeColor = $cOk; $status.Text = 'Done' }
+        else { $status.ForeColor = $cErr; $status.Text = 'Failed - see the log' }
+    })
+
+    $btnShow.Add_Click({
+        if ($state.Last) { Start-Process explorer.exe -ArgumentList ('/select,"{0}"' -f $state.Last) }
+    })
+
+    $btnLoad.Add_Click({
+        $d = New-Object Windows.Forms.OpenFileDialog
+        $d.Filter = 'Prefix script (*.prx)|*.prx|All files (*.*)|*.*'
+        if ($d.ShowDialog() -ne 'OK') { return }
+        try {
+            $cfg = Read-Prx $d.FileName
+            $dir = Split-Path $d.FileName
+            foreach ($k in $cfg.Keys) {
+                if (-not $prxMap.ContainsKey($k)) { Write-Log "Unknown key ignored: $k" $cWarn; continue }
+                $n = $prxMap[$k]; $v = $cfg[$k]
+                if ($fields.ContainsKey($n)) {
+                    $s = [string]$v
+                    if (($pathKeys -contains $n) -and $s -and -not [IO.Path]::IsPathRooted($s)) { $s = Join-Path $dir $s }
+                    $fields[$n].Text = $s
+                } elseif ($checks.ContainsKey($n)) {
+                    if ($v -is [string]) { $v = [bool]($v -match '^(@?true|yes|1)$') }
+                    $checks[$n].Checked = [bool]$v
+                }
+            }
+            Write-Log ('Loaded ' + $d.FileName) $cOk
+        } catch {
+            [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Prefix', 'OK', 'Error')
+        }
+    })
+
+    $btnSave.Add_Click({
+        $d = New-Object Windows.Forms.SaveFileDialog
+        $d.Filter = 'Prefix script (*.prx)|*.prx'; $d.DefaultExt = 'prx'
+        if ($d.ShowDialog() -ne 'OK') { return }
+        $p = & $collect
+        $dir = Split-Path $d.FileName
+        $lines = New-Object Collections.Generic.List[string]
+        $lines.Add('& Created by the Prefix GUI')
+        foreach ($k in $p.Keys) {
+            $v = $p[$k]
+            if ($v -is [bool]) { $lines.Add(('{0}: {1}' -f $k, $(if ($v) { '@true' } else { '@false' }))) }
+            else {
+                $s = ([string]$v) -replace '"', ''
+                if ($pathKeys -contains $k) { $s = Get-Rel $s $dir }
+                $lines.Add(('{0}: "{1}"' -f $k, $s))
+            }
+        }
+        [IO.File]::WriteAllLines($d.FileName, $lines.ToArray())
+        Write-Log ('Saved ' + $d.FileName) $cOk
+    })
+
+    $btnClose.Add_Click({ $form.Close() })
+    [void]$form.ShowDialog()
+}
+
+$onlyCommon = @($PSBoundParameters.Keys | Where-Object { $_ -notin 'Verbose', 'Debug' }).Count -eq 0
+if ($GUIOpen -or $onlyCommon) {
+    if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
+        # WinForms needs a single-threaded apartment: restart this script as STA
+        $hostExe = (Get-Process -Id $PID).Path
+        & $hostExe -STA -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -GUIOpen
+        return
+    }
+    Show-PrefixGui
+    return
 }
 
 if ($InstallerFileScript) {

@@ -1,0 +1,1 @@
+@echo [%~nx0] hello
