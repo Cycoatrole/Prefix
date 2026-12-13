@@ -1,14 +1,26 @@
 # Prefix
 To use **Prefix** use the Batch file or use PowerShell to run Prefix
 
-Run:
+If you are in PowerShell, run:
 
 ```powershell
-Prefix -?
+.\Prefix.ps1 -?
 ```
 
 or:
 
 ```powershell
-help Prefix
+Get-Help Prefix
+```
+
+But if you are in CMD, run:
+
+```cmd
+Prefix.bat --help
+```
+
+or:
+
+```cmd
+Prefix.bat -?
 ```
