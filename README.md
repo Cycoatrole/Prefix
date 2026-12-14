@@ -24,3 +24,11 @@ or:
 ```cmd
 Prefix.bat -?
 ```
+# Get Started
+You can open a **Prefix** GUI by running `Prefix` with no argumets, or:
+
+```powershell
+Prefix -GUIOpen
+```
+
+Use the `example` folder for your first time trying `Prefix`

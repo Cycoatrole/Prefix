@@ -36,6 +36,7 @@
   RunAppAsAdminCheckBox / RunAppAsAdmin        same, for "always run the app as administrator"
   InstallDetails              show the details/summary page before installing
   CLISetup / GUISetup         console wizard / GUI wizard. Both = GUI, and --cli opens the console one
+  SetupVerbose                the built setup shows a detailed (verbose) log by default
   SignCertThumbprint          optional: Authenticode-sign the setup with a code-signing cert you own
   TimestampServer             timestamp server used when signing
 
@@ -53,6 +54,8 @@
   Silent flags of the built setup:
     --install-automatically --install-location:"<dir>" --scope:user|all
     --add-to-path:yes|no --desktop-shortcut:yes|no --run-as-admin:yes|no --uninstall:"<dir>"
+    --verbose[:yes|no]   detailed log (console output in CLI mode; in GUI mode a checkbox on the details
+                         page, and with silent/uninstall runs it attaches to the console you started it from)
 #>
 [CmdletBinding()]
 param(
@@ -79,6 +82,7 @@ param(
     [bool]$InstallDetails = $true,
     [bool]$CLISetup = $false,
     [bool]$GUISetup = $true,
+    [bool]$SetupVerbose = $false,
     [string]$SignCertThumbprint,
     [string]$TimestampServer = 'http://timestamp.digicert.com',
     [switch]$GUIOpen,
@@ -128,7 +132,7 @@ $prxMap = @{
     addtopathcheckbox = 'AddToPathCheckBox'; addtopath = 'AddToPath'
     desktopshortcutcheckbox = 'DesktopShortcutCheckBox'; desktopshortcut = 'DesktopShortcut'
     runappasadmincheckbox = 'RunAppAsAdminCheckBox'; runappasadmin = 'RunAppAsAdmin'
-    installdetails = 'InstallDetails'; clisetup = 'CLISetup'; guisetup = 'GUISetup'
+    installdetails = 'InstallDetails'; clisetup = 'CLISetup'; guisetup = 'GUISetup'; setupverbose = 'SetupVerbose'
     signcertthumbprint = 'SignCertThumbprint'; timestampserver = 'TimestampServer'
 }
 
@@ -364,6 +368,7 @@ function Show-PrefixGui {
     Add-Check 'RunAppAsAdmin' '   ...run app as administrator by default' $false 'Forces the installed app to always ask for admin rights.'
     Add-Check 'GUISetup' 'GUI setup (window)' $true ''
     Add-Check 'CLISetup' 'CLI setup (console, --cli)' $false 'With GUI also on, start the setup with --cli for the console wizard.'
+    Add-Check 'SetupVerbose' 'Setup shows a verbose log by default' $false 'The built setup logs every step (also available with --verbose).'
 
     Add-Header 'Signing (optional)'
     Add-Field 'SignCertThumbprint' 'Certificate thumbprint' '' '' 'Thumbprint of a code-signing certificate in your personal store.'
@@ -405,15 +410,21 @@ function Show-PrefixGui {
     $form.Controls.Add($bottom)
     $form.Controls.Add($header)
 
-    function Write-Log([string]$text, $color) {
+    # one place for all log output: coloured line in the window AND the same line in the console that started Prefix
+    $logColors = @{ info = $cLogText; muted = $cLogMuted; warn = $cWarn; err = $cErr; ok = $cOk }
+    $conColors = @{ info = 'Gray'; muted = 'DarkGray'; warn = 'Yellow'; err = 'Red'; ok = 'Green' }
+    function Write-Log([string]$text, [string]$kind = 'info', [switch]$NoConsole) {
         $log.SelectionStart = $log.TextLength
         $log.SelectionLength = 0
-        $log.SelectionColor = $color
+        $log.SelectionColor = $logColors[$kind]
         $log.AppendText($text + "`n")
         $log.SelectionColor = $log.ForeColor
         $log.ScrollToCaret()
+        if (-not $NoConsole) {
+            try { Write-Host $text -ForegroundColor $conColors[$kind] } catch { }
+        }
     }
-    Write-Log 'Fill in the fields above and press "Build setup".' $cLogMuted
+    Write-Log 'Fill in the fields above and press "Build setup".' 'muted' -NoConsole
 
     $collect = {
         $p = [ordered]@{}
@@ -437,28 +448,35 @@ function Show-PrefixGui {
         $prog.Visible = $true
         $status.ForeColor = $cMuted; $status.Text = 'Building...'
         $ok = $true
+        Write-Host ''
+        Write-Host ('==== Prefix build started {0} ====' -f (Get-Date -Format 'HH:mm:ss')) -ForegroundColor Cyan
         try {
             & $PSCommandPath @p -Verbose:$verbose *>&1 | ForEach-Object {
-                $rec = $_; $line = "$rec"; $color = $cLogText
-                if ($rec -is [Management.Automation.VerboseRecord]) { $color = $cLogMuted }
-                elseif ($rec -is [Management.Automation.WarningRecord]) { $color = $cWarn; $line = 'WARNING: ' + $line }
-                elseif ($rec -is [Management.Automation.ErrorRecord]) { $color = $cErr; $line = 'ERROR: ' + $line; $ok = $false }
-                elseif ($line -match '^Created:\s+(.+)$') { $color = $cOk; $state.Last = $Matches[1].Trim() }
-                elseif ($line -match '^SHA256:') { $color = $cOk }
-                Write-Log $line $color
+                $rec = $_; $line = "$rec"; $kind = 'info'
+                if ($rec -is [Management.Automation.VerboseRecord]) { $kind = 'muted' }
+                elseif ($rec -is [Management.Automation.WarningRecord]) { $kind = 'warn'; $line = 'WARNING: ' + $line }
+                elseif ($rec -is [Management.Automation.ErrorRecord]) { $kind = 'err'; $line = 'ERROR: ' + $line; $ok = $false }
+                elseif ($line -match '^Created:\s+(.+)$') { $kind = 'ok'; $state.Last = $Matches[1].Trim() }
+                elseif ($line -match '^SHA256:') { $kind = 'ok' }
+                Write-Log $line $kind
                 [Windows.Forms.Application]::DoEvents()
             }
         } catch {
             $ok = $false
-            Write-Log ('ERROR: ' + $_.Exception.Message) $cErr
+            Write-Log ('ERROR: ' + $_.Exception.Message) 'err'
         } finally {
             $form.Cursor = [Windows.Forms.Cursors]::Default
             $prog.Visible = $false
             $btnBuild.Enabled = $true
             if ($state.Last -and (Test-Path -LiteralPath $state.Last)) { $btnShow.Enabled = $true }
         }
-        if ($ok -and $state.Last) { $status.ForeColor = $cOk; $status.Text = 'Done' }
-        else { $status.ForeColor = $cErr; $status.Text = 'Failed - see the log' }
+        if ($ok -and $state.Last) {
+            $status.ForeColor = $cOk; $status.Text = 'Done'
+            Write-Host '==== Build finished ====' -ForegroundColor Green
+        } else {
+            $status.ForeColor = $cErr; $status.Text = 'Failed - see the log'
+            Write-Host '==== Build failed ====' -ForegroundColor Red
+        }
     })
 
     $btnShow.Add_Click({
@@ -473,7 +491,7 @@ function Show-PrefixGui {
             $cfg = Read-Prx $d.FileName
             $dir = Split-Path $d.FileName
             foreach ($k in $cfg.Keys) {
-                if (-not $prxMap.ContainsKey($k)) { Write-Log "Unknown key ignored: $k" $cWarn; continue }
+                if (-not $prxMap.ContainsKey($k)) { Write-Log "Unknown key ignored: $k" 'warn'; continue }
                 $n = $prxMap[$k]; $v = $cfg[$k]
                 if ($fields.ContainsKey($n)) {
                     $s = [string]$v
@@ -484,7 +502,7 @@ function Show-PrefixGui {
                     $checks[$n].Checked = [bool]$v
                 }
             }
-            Write-Log ('Loaded ' + $d.FileName) $cOk
+            Write-Log ('Loaded ' + $d.FileName) 'ok'
         } catch {
             [void][Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Prefix', 'OK', 'Error')
         }
@@ -508,7 +526,7 @@ function Show-PrefixGui {
             }
         }
         [IO.File]::WriteAllLines($d.FileName, $lines.ToArray())
-        Write-Log ('Saved ' + $d.FileName) $cOk
+        Write-Log ('Saved ' + $d.FileName) 'ok'
     })
 
     $btnClose.Add_Click({ $form.Close() })
@@ -573,7 +591,7 @@ if ($SetupIcon) { $SetupIcon = (Resolve-Path -LiteralPath $SetupIcon).Path }
 Write-Verbose "Source:        $Source"
 Write-Verbose "Output:        $Output"
 Write-Verbose "Name/Product/Friendly: $Name / $ProductName / $FriendlyName   Publisher: $Publisher   Version: $Version"
-Write-Verbose "Modes:         GUI=$GUISetup CLI=$CLISetup   SetupAdmin=$SetupAdmin"
+Write-Verbose "Modes:         GUI=$GUISetup CLI=$CLISetup   SetupAdmin=$SetupAdmin   SetupVerbose=$SetupVerbose"
 Write-Verbose "Pages:         scopePopup=$InstallToWhatUserPopup location=$InstallLocation details=$InstallDetails"
 Write-Verbose "Options:       pathBox=$AddToPathCheckBox($AddToPath) shortcutBox=$DesktopShortcutCheckBox($DesktopShortcut) adminBox=$RunAppAsAdminCheckBox($RunAppAsAdmin)"
 
@@ -678,6 +696,7 @@ internal static class Setup
     internal const bool DefShortcut = __SHORTDEF__;
     internal const bool ShowAdminBox = __ADMINBOX__;
     internal const bool DefRunAdmin = __ADMINDEF__;
+    internal const bool DefVerbose = __VERBOSE__;
 
     const string ReceiptName = ".install-receipt";
     const string LayersKey = @"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers";
@@ -685,6 +704,8 @@ internal static class Setup
     static readonly StringComparison IC = StringComparison.OrdinalIgnoreCase;
 
     internal static bool CliMode;
+    internal static bool Verbose;        // detailed log (--verbose)
+    internal static bool ConsoleReady;   // a console we can print to
     internal static readonly string Exe = Assembly.GetExecutingAssembly().Location;
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -709,11 +730,13 @@ internal static class Setup
         bool silent = false, showDone = false, wantCli = false;
         string uninstall = null, scope = null, dir = null;
         bool? addPath = null, shortcut = null, runAdmin = null;
+        Verbose = DefVerbose;
         foreach (string a in args)
         {
             if (a.Equals("--install-automatically", IC)) silent = true;
             else if (a.Equals("--show-done", IC)) showDone = true;
             else if (a.Equals("--cli", IC)) wantCli = true;
+            else if (a.StartsWith("--verbose", IC)) Verbose = a.Length == 9 || (a.Length > 10 && a[9] == ':' && Yes(a.Substring(10)));
             else if (a.StartsWith("--add-to-path:", IC)) addPath = Yes(a.Substring(14));
             else if (a.StartsWith("--desktop-shortcut:", IC)) shortcut = Yes(a.Substring(19));
             else if (a.StartsWith("--run-as-admin:", IC)) runAdmin = Yes(a.Substring(15));
@@ -722,12 +745,14 @@ internal static class Setup
             else if (a.StartsWith("--uninstall:", IC)) uninstall = a.Substring(12).Trim('"').TrimEnd('\\');
         }
 #if !HAS_GUI
-        CliMode = true;
+        CliMode = true; ConsoleReady = true;
 #elif HAS_CLI
-        if (wantCli) { OpenConsole(); CliMode = true; }
+        if (wantCli) { OpenConsole(); CliMode = true; ConsoleReady = true; }
 #endif
 #if HAS_GUI
         if (!CliMode) Application.EnableVisualStyles();
+        // silent / uninstall runs have no window: with --verbose attach to the console we were started from
+        if (!CliMode && Verbose && (silent || uninstall != null)) { OpenConsole(); ConsoleReady = true; }
 #endif
         if (uninstall != null) return Uninstall(uninstall, showDone);
 
@@ -749,8 +774,12 @@ internal static class Setup
             o.AddPath = addPath.HasValue ? addPath.Value : DefAddPath;
             o.Shortcut = shortcut.HasValue ? shortcut.Value : DefShortcut;
             o.RunAsAdmin = runAdmin.HasValue ? runAdmin.Value : DefRunAdmin;
-            try { Install(o, null); return 0; }
-            catch (Exception) { return 1; }
+            try { Install(o, (Verbose && ConsoleReady) ? new Progress(ConsoleLog) : null); return 0; }
+            catch (Exception ex)
+            {
+                if (ConsoleReady) Console.WriteLine("Error: " + ex.Message);
+                return 1;
+            }
         }
 
         bool lockedAll = scope == "all" && admin;
@@ -767,7 +796,7 @@ internal static class Setup
         return ConsoleWizard(admin, popup, initAll);
     }
 
-#if HAS_GUI && HAS_CLI
+#if HAS_GUI
     [DllImport("kernel32.dll")] static extern bool AttachConsole(int pid);
     [DllImport("kernel32.dll")] static extern bool AllocConsole();
     static void OpenConsole()
@@ -901,9 +930,27 @@ internal static class Setup
         catch (Win32Exception) { return 1223; }
     }
 
+    // log(percent, text): percent < 0 = detail line only, text == null = progress only
     static void Say(Progress log, int percent, string text)
     {
         if (log != null) log(percent, text);
+    }
+
+    static void V(Progress log, string text)
+    {
+        if (Verbose && log != null) log(-1, text);
+    }
+
+    // verbose line straight to the console (uninstall has no progress callback)
+    static void Vc(string text)
+    {
+        if (Verbose && ConsoleReady) Console.WriteLine("       " + text);
+    }
+
+    internal static void ConsoleLog(int p, string t)
+    {
+        if (t == null) return;
+        Console.WriteLine(p < 0 ? "       " + t : "[" + p.ToString().PadLeft(3) + "%] " + t);
     }
 
     internal static string Summary(Options o)
@@ -930,6 +977,7 @@ internal static class Setup
 
     internal static void Install(Options o, Progress log)
     {
+        Stopwatch sw = Stopwatch.StartNew();
         string dir = FullTrim(o.Dir);
         string err = CheckDir(dir, o.AllUsers);
         if (err != null) throw new InvalidOperationException(err);
@@ -937,6 +985,8 @@ internal static class Setup
         o.Dir = dir;
         Directory.CreateDirectory(dir);
         Say(log, 0, "Installing to " + dir);
+        V(log, "Scope: " + (o.AllUsers ? "all users" : "current user") + "; running as administrator: " + IsAdmin());
+        V(log, "Setup file: " + Exe);
 
         List<string> files = new List<string>();
         List<string> dirs = new List<string>();
@@ -945,13 +995,18 @@ internal static class Setup
         using (ZipArchive zip = new ZipArchive(s, ZipArchiveMode.Read))
         {
             int n = zip.Entries.Count, i = 0;
+            Say(log, 1, "Extracting " + n + " entries...");
             foreach (ZipArchiveEntry e in zip.Entries)
             {
                 i++;
                 string rel = e.FullName.Replace('/', '\\');
                 if (rel.Length == 0) continue;
                 string dest = Path.GetFullPath(Path.Combine(dir, rel));
-                if (!dest.StartsWith(root, IC)) continue;   // never write outside the install folder
+                if (!dest.StartsWith(root, IC))   // never write outside the install folder
+                {
+                    V(log, "Skipped (outside the install folder): " + rel);
+                    continue;
+                }
                 if (rel.EndsWith("\\"))
                 {
                     Directory.CreateDirectory(dest);
@@ -967,10 +1022,14 @@ internal static class Setup
                     using (FileStream dst = File.Create(dest)) src.CopyTo(dst);
                     files.Add(rel);
                 }
-                Say(log, i * 80 / n, "Extracted " + rel);
+                Say(log, i * 80 / n, Verbose ? "Extracted " + rel : null);
             }
+            Say(log, 80, "Extracted " + files.Count + " files");
         }
-        File.Copy(Exe, Path.Combine(dir, "uninstall.exe"), true);
+        string un = Path.Combine(dir, "uninstall.exe");
+        File.Copy(Exe, un, true);
+        Say(log, 82, "Created uninstall.exe");
+        V(log, "uninstall.exe: " + un);
 
         // receipt: exactly what we wrote, so uninstall removes only that
         List<string> lines = new List<string>();
@@ -978,28 +1037,34 @@ internal static class Setup
         lines.Add("SCOPE=" + (o.AllUsers ? "all" : "user"));
         foreach (string f in files) lines.Add("F=" + f);
         foreach (string d in dirs) lines.Add("D=" + d);
-        File.WriteAllLines(Path.Combine(dir, ReceiptName), lines.ToArray(), new UTF8Encoding(false));
-        Say(log, 84, "Created uninstall.exe");
+        string receipt = Path.Combine(dir, ReceiptName);
+        File.WriteAllLines(receipt, lines.ToArray(), new UTF8Encoding(false));
+        V(log, "Receipt: " + receipt + " (" + files.Count + " files, " + dirs.Count + " folders)");
 
         string main = MainExe.Length > 0 ? Path.Combine(dir, MainExe) : null;
         RegisterUninstall(dir, main, o.AllUsers);
         Say(log, 88, "Registered in Apps & features");
+        V(log, "Registry: " + (o.AllUsers ? "HKLM" : "HKCU") + "\\" + ArpKey);
         if (o.AddPath)
         {
             SetPath(dir, true, o.AllUsers);
             Say(log, 92, "Added to PATH (" + (o.AllUsers ? "all users" : "current user") + ")");
+            V(log, "Registry: " + (o.AllUsers ? "HKLM\\" + MachineEnvKey : "HKCU\\Environment") + "  Path (REG_EXPAND_SZ), then WM_SETTINGCHANGE broadcast");
         }
         if (o.Shortcut && main != null)
         {
             CreateShortcut(main, dir, o.AllUsers);
             Say(log, 95, "Created desktop shortcut");
+            V(log, "Shortcut: " + Path.Combine(DesktopDir(o.AllUsers), LnkName) + " -> " + main);
         }
         if (o.RunAsAdmin && main != null)
         {
             SetRunAsAdmin(main, true, o.AllUsers);
             Say(log, 98, Friendly + " will always run as administrator");
+            V(log, "Registry: " + (o.AllUsers ? "HKLM" : "HKCU") + "\\" + LayersKey + "  [" + main + "] = ~ RUNASADMIN");
         }
         Say(log, 100, "Done.");
+        V(log, "Finished in " + sw.ElapsedMilliseconds + " ms");
     }
 
     static bool ReadReceipt(string dir, out string scope, List<string> files, List<string> dirs)
@@ -1179,7 +1244,9 @@ internal static class Setup
         }
         try
         {
+            Vc("Uninstalling " + Friendly + " from " + dir + " (scope: " + scope + ")");
             RemoveShortcuts(dir);
+            Vc("Desktop shortcuts removed (if present)");
             if (MainExe.Length > 0)
             {
                 string main = Path.Combine(dir, MainExe);
@@ -1188,7 +1255,9 @@ internal static class Setup
             }
             try { SetPath(dir, false, false); } catch (Exception) { }
             try { SetPath(dir, false, true); } catch (Exception) { }
+            Vc("PATH entries removed (user and machine)");
             UnregisterUninstall(dir);
+            Vc("Apps & features entry removed");
 
             for (int i = files.Count - 1; i >= 0; i--) DeleteInside(dir, files[i], false);
             dirs.Sort(delegate(string a, string b) { return b.Length.CompareTo(a.Length); });
@@ -1199,6 +1268,7 @@ internal static class Setup
                 catch (Exception) { Thread.Sleep(250); }
             }
             try { File.Delete(Path.Combine(dir, ReceiptName)); } catch (Exception) { }
+            Vc("Removed " + files.Count + " files / " + dirs.Count + " folders listed in the receipt");
             try { Directory.Delete(dir, false); } catch (Exception) { }
 
             if (showDone)
@@ -1281,12 +1351,13 @@ internal static class Setup
             Console.WriteLine();
             Console.WriteLine("Install details:");
             Console.WriteLine(Summary(o));
+            if (!Verbose) Verbose = Ask("Show a detailed (verbose) log?", false);
             if (!Ask("Install now?", true)) return 0;
         }
         int code = 0;
         try
         {
-            Install(o, delegate(int p, string t) { Console.WriteLine("[" + p.ToString().PadLeft(3) + "%] " + t); });
+            Install(o, ConsoleLog);
             Console.WriteLine();
             Console.WriteLine(Friendly + " installed.");
         }
@@ -1318,7 +1389,7 @@ internal class SetupForm : Form
     Button back, next, cancel;
     RadioButton rbUser, rbAll;
     TextBox box, summary;
-    CheckBox chkPath, chkShort, chkAdmin;
+    CheckBox chkPath, chkShort, chkAdmin, chkVerbose;
     ProgressBar bar;
     ListBox log;
 
@@ -1377,8 +1448,9 @@ internal class SetupForm : Form
         if (Setup.MainExe.Length > 0 && Setup.ShowAdminBox) { chkAdmin.SetBounds(10, y, 460, 24); pages[POpt].Controls.Add(chkAdmin); y += 40; anyOpt = true; }
 
         // details
-        summary = new TextBox(); summary.Multiline = true; summary.ReadOnly = true; summary.SetBounds(0, 10, 490, 210);
-        pages[PDet].Controls.Add(summary);
+        summary = new TextBox(); summary.Multiline = true; summary.ReadOnly = true; summary.SetBounds(0, 10, 490, 175);
+        chkVerbose = new CheckBox(); chkVerbose.Text = "Show a detailed (verbose) log"; chkVerbose.Checked = Setup.Verbose; chkVerbose.SetBounds(0, 195, 440, 24);
+        pages[PDet].Controls.AddRange(new Control[] { summary, chkVerbose });
 
         // progress
         bar = new ProgressBar(); bar.SetBounds(0, 10, 490, 20);
@@ -1473,13 +1545,17 @@ internal class SetupForm : Form
     void DoInstall()
     {
         next.Enabled = false; back.Enabled = false; cancel.Enabled = false;
+        Setup.Verbose = chkVerbose.Checked;
         try
         {
             Setup.Install(o, delegate(int p, string t)
             {
-                bar.Value = Math.Min(100, p);
-                log.Items.Add(t);
-                log.TopIndex = log.Items.Count - 1;
+                if (p >= 0) bar.Value = Math.Min(100, p);
+                if (t != null)
+                {
+                    log.Items.Add(t);
+                    log.TopIndex = log.Items.Count - 1;
+                }
                 Application.DoEvents();
             });
             log.Items.Add("Installation complete.");
@@ -1531,6 +1607,7 @@ $tokens = @{
     '__SHORTDEF__'   = CsBool $DesktopShortcut
     '__ADMINBOX__'   = CsBool $RunAppAsAdminCheckBox
     '__ADMINDEF__'   = CsBool $RunAppAsAdmin
+    '__VERBOSE__'    = CsBool $SetupVerbose
 }
 # single pass: a value containing "__SOMETHING__" can never be re-substituted
 $cs = [regex]::Replace($cs, '__[A-Z]+__', [Text.RegularExpressions.MatchEvaluator]{

@@ -1,0 +1,22 @@
+& Created by the Prefix GUI
+Source: "D:\Users\Sahand\Projects\Big Projects\GitHub\Prefix\example"
+Output: "D:\Users\Sahand\Projects\Big Projects\GitHub\Prefix\example-setup.exe"
+Name: "example"
+ProductName: "example"
+FriendlyName: "Example"
+Publisher: "Cycoatrole"
+Version: "1.0.0.0"
+Exe: "main.bat"
+SetupAdmin: @true
+InstallToWhatUserPopup: @false
+InstallLocation: @true
+InstallDetails: @true
+AddToPathCheckBox: @false
+AddToPath: @false
+DesktopShortcutCheckBox: @true
+DesktopShortcut: @true
+RunAppAsAdminCheckBox: @false
+RunAppAsAdmin: @false
+GUISetup: @true
+CLISetup: @false
+SetupVerbose: @false
